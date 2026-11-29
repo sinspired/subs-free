@@ -43,10 +43,11 @@ type GuiApp struct {
 	// webUIWin WebUI 管理面板大窗（按需创建；关闭时销毁并回到主界面，最小化则隐藏进托盘）。
 	webUIWin *application.WebviewWindow
 
-	// mainClosing 为 true 时放行主界面直接销毁（不弹出退出确认框）。
-	mainClosing atomic.Bool
-	// webUISilentClose 为 true 时表示代码主动关闭 WebUI（如 BackToMain / HideToTray），不重复打开主界面。
-	webUISilentClose atomic.Bool
+	// 绑定到当前 mainWin / webUIWin 实例的关闭控制标志（只读 .Load()，不通过 CompareAndSwap 消费，避免多次 WindowClosing 派发导致误拦截）。
+	mainAllowClose   *atomic.Bool
+	webUISilentClose *atomic.Bool
+	// quitting 为 true 时表示应用正在退出，所有 WindowClosing 钩子均直接放行。
+	quitting atomic.Bool
 
 	// keyManualOverride 标记本次运行期间用户已手动修改过 API Key，立即消除随机密钥告警。
 	keyManualOverride atomic.Bool
@@ -139,6 +140,36 @@ func getLocalIPv4s() []string {
 	return ips
 }
 
+// forceCloseMainWindow 在主线程安全销毁当前 mainWin（不弹出退出确认框）。
+func (g *GuiApp) forceCloseMainWindow() {
+	win := g.mainWin
+	if win == nil {
+		return
+	}
+	if g.mainAllowClose != nil {
+		g.mainAllowClose.Store(true)
+	}
+	g.mainWin = nil
+	g.mainAllowClose = nil
+	win.Hide()
+	win.Close()
+}
+
+// forceCloseWebUIWindow 在主线程静默销毁当前 webUIWin（不自动回跳主界面）。
+func (g *GuiApp) forceCloseWebUIWindow() {
+	win := g.webUIWin
+	if win == nil {
+		return
+	}
+	if g.webUISilentClose != nil {
+		g.webUISilentClose.Store(true)
+	}
+	g.webUIWin = nil
+	g.webUISilentClose = nil
+	win.Hide()
+	win.Close()
+}
+
 // createMainWindow 在主线程创建或聚焦 App 主界面窗口。
 func (g *GuiApp) createMainWindow() {
 	wailsApp := application.Get()
@@ -191,14 +222,19 @@ func (g *GuiApp) createMainWindow() {
 		BackgroundType: application.BackgroundTypeTranslucent,
 	})
 
+	allowClose := &atomic.Bool{}
 	g.mainWin = win
+	g.mainAllowClose = allowClose
 	windowVisible.Store(true)
 
 	// 点击主界面 ×：拦截并弹出 QuitDialog，由用户选择「退出」或「后台运行」
 	win.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
-		if g.mainClosing.CompareAndSwap(true, false) {
-			g.mainWin = nil
-			if g.webUIWin == nil || !g.webUIWin.IsVisible() {
+		if allowClose.Load() || g.quitting.Load() {
+			if g.mainWin == win {
+				g.mainWin = nil
+				g.mainAllowClose = nil
+			}
+			if !g.inWebUI.Load() && (g.webUIWin == nil || !g.webUIWin.IsVisible()) {
 				windowVisible.Store(false)
 			}
 			if g.onTraySync != nil {
@@ -212,7 +248,9 @@ func (g *GuiApp) createMainWindow() {
 
 	// 保留主界面原生最小化到任务栏，仅同步托盘菜单状态
 	win.OnWindowEvent(events.Common.WindowMinimise, func(e *application.WindowEvent) {
-		windowVisible.Store(false)
+		if !g.inWebUI.Load() && (g.webUIWin == nil || !g.webUIWin.IsVisible()) {
+			windowVisible.Store(false)
+		}
 		if g.onTraySync != nil {
 			g.onTraySync()
 		}
@@ -236,7 +274,9 @@ func (g *GuiApp) createMainWindow() {
 		}
 	})
 	win.OnWindowEvent(events.Common.WindowHide, func(e *application.WindowEvent) {
-		windowVisible.Store(false)
+		if !g.inWebUI.Load() && (g.webUIWin == nil || !g.webUIWin.IsVisible()) {
+			windowVisible.Store(false)
+		}
 		if g.onTraySync != nil {
 			g.onTraySync()
 		}
@@ -255,11 +295,7 @@ func (g *GuiApp) openMainWindow() {
 // closeMainWindow 主动销毁主界面窗口（不弹出退出确认框）。
 func (g *GuiApp) closeMainWindow() {
 	application.InvokeAsync(func() {
-		if g.mainWin == nil {
-			return
-		}
-		g.mainClosing.Store(true)
-		g.mainWin.Close()
+		g.forceCloseMainWindow()
 	})
 }
 
@@ -350,12 +386,18 @@ func (g *GuiApp) EnterWebUI() {
 				BackgroundType: application.BackgroundTypeTranslucent,
 			})
 
+			silentClose := &atomic.Bool{}
+			var backToMainOnce sync.Once
 			g.webUIWin = win
+			g.webUISilentClose = silentClose
 			windowVisible.Store(true)
 
 			// WebUI 关闭 ×：直接销毁管理面板释放 WebView2 进程，并回到 App 主界面
 			win.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
-				g.webUIWin = nil
+				if g.webUIWin == win {
+					g.webUIWin = nil
+					g.webUISilentClose = nil
+				}
 				g.inWebUI.Store(false)
 				if g.mainWin == nil {
 					windowVisible.Store(false)
@@ -363,10 +405,12 @@ func (g *GuiApp) EnterWebUI() {
 				if g.onTraySync != nil {
 					g.onTraySync()
 				}
-				if g.webUISilentClose.CompareAndSwap(true, false) {
+				if silentClose.Load() || g.quitting.Load() {
 					return
 				}
-				g.openMainWindow()
+				backToMainOnce.Do(func() {
+					g.openMainWindow()
+				})
 			})
 
 			// WebUI 最小化 _：隐藏收进托盘并暂停前端轮询，保留原窗口状态
@@ -379,7 +423,9 @@ func (g *GuiApp) EnterWebUI() {
 			})
 
 			win.OnWindowEvent(events.Common.WindowHide, func(e *application.WindowEvent) {
-				windowVisible.Store(false)
+				if g.mainWin == nil || !g.mainWin.IsVisible() {
+					windowVisible.Store(false)
+				}
 				win.EmitEvent("webui:visibility", false)
 				if g.onTraySync != nil {
 					g.onTraySync()
@@ -413,10 +459,7 @@ func (g *GuiApp) EnterWebUI() {
 		}
 
 		// 进入管理界面后销毁主界面窗口，避免同时常驻两个 WebView2 进程
-		if g.mainWin != nil {
-			g.mainClosing.Store(true)
-			g.mainWin.Close()
-		}
+		g.forceCloseMainWindow()
 
 		if g.onTraySync != nil {
 			g.onTraySync()
@@ -450,12 +493,12 @@ func (g *GuiApp) GetConfigPath() string {
 
 // BackToMain 从管理面板返回 App 主界面（销毁 WebUI 进程并重新打开主界面）
 func (g *GuiApp) BackToMain() {
-	g.inWebUI.Store(false)
-	g.openMainWindow()
 	application.InvokeAsync(func() {
-		if g.webUIWin != nil {
-			g.webUISilentClose.Store(true)
-			g.webUIWin.Close()
+		g.inWebUI.Store(false)
+		g.createMainWindow()
+		g.forceCloseWebUIWindow()
+		if g.onTraySync != nil {
+			g.onTraySync()
 		}
 	})
 }
@@ -713,14 +756,8 @@ func (g *GuiApp) ToggleFromTray() {
 func (g *GuiApp) HideToTray() {
 	g.inWebUI.Store(false)
 	application.InvokeAsync(func() {
-		if g.webUIWin != nil {
-			g.webUISilentClose.Store(true)
-			g.webUIWin.Close()
-		}
-		if g.mainWin != nil {
-			g.mainClosing.Store(true)
-			g.mainWin.Close()
-		}
+		g.forceCloseWebUIWindow()
+		g.forceCloseMainWindow()
 		if g.logsWin != nil {
 			g.logsWin.Close()
 		}
@@ -751,9 +788,8 @@ func (g *GuiApp) hideActiveWindow() {
 	application.InvokeAsync(func() {
 		if g.inWebUI.Load() && g.webUIWin != nil {
 			hideWindow(g.webUIWin)
-		} else if g.mainWin != nil {
-			g.mainClosing.Store(true)
-			g.mainWin.Close()
+		} else {
+			g.forceCloseMainWindow()
 		}
 		if g.onTraySync != nil {
 			g.onTraySync()
@@ -763,6 +799,7 @@ func (g *GuiApp) hideActiveWindow() {
 
 // QuitApp 供前端"关闭确认对话框"选择退出时调用。
 func (g *GuiApp) QuitApp() {
+	g.quitting.Store(true)
 	sendOSNotification("Subs Free", "应用正在关闭…")
 	app := application.Get()
 	if app != nil {

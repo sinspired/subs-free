@@ -116,7 +116,10 @@ func main() {
 		sendOSNotification("Subs Free", "应用已关闭")
 	})
 
-	onQuit := func() { wailsApp.Quit() }
+	onQuit := func() {
+		guiApp.quitting.Store(true)
+		wailsApp.Quit()
+	}
 	startSysTray(wailsApp, guiApp, coreApp, onQuit)
 
 	// Wails 就绪后才启动后端
