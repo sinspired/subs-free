@@ -23,6 +23,7 @@ jobs:
       content: ${{ steps.cliff.outputs.content }}
       core_version: ${{ steps.core.outputs.version }}
       core_commit: ${{ steps.core.outputs.commit }}
+      release_type: ${{ steps.release_type.outputs.type }}
 
     steps:
       - name: Checkout
@@ -514,7 +515,8 @@ jobs:
   # 5. 发送通知
   notify:
     name: Send Release Notifications
-    needs: release
+    needs: [release, changelog]
+    if: github.ref_type == 'tag' && needs.changelog.outputs.release_type == 'stable'
     runs-on: ubuntu-latest
     permissions:
       contents: read
