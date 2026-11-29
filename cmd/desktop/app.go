@@ -43,9 +43,13 @@ type GuiApp struct {
 	// webUIWin WebUI 管理面板大窗（按需创建；关闭时销毁并回到主界面，最小化则隐藏进托盘）。
 	webUIWin *application.WebviewWindow
 
-	// 绑定到当前 mainWin / webUIWin 实例的关闭控制标志（只读 .Load()，不通过 CompareAndSwap 消费，避免多次 WindowClosing 派发导致误拦截）。
-	mainAllowClose   *atomic.Bool
-	webUISilentClose *atomic.Bool
+	// 窗口创建防重入锁与每窗口独立的关闭状态（主线程维护）
+	creatingMain       atomic.Bool
+	creatingWebUI      atomic.Bool
+	lastTrayToggleNano atomic.Int64
+	mainAllowCloses    map[*application.WebviewWindow]*atomic.Bool
+	webUISilentCloses  map[*application.WebviewWindow]*atomic.Bool
+	closingWins        map[*application.WebviewWindow]struct{}
 	// quitting 为 true 时表示应用正在退出，所有 WindowClosing 钩子均直接放行。
 	quitting atomic.Bool
 
@@ -140,44 +144,146 @@ func getLocalIPv4s() []string {
 	return ips
 }
 
-// forceCloseMainWindow 在主线程安全销毁当前 mainWin（不弹出退出确认框）。
-func (g *GuiApp) forceCloseMainWindow() {
-	win := g.mainWin
-	if win == nil {
-		return
+func (g *GuiApp) wailsApp() *application.App {
+	if w := application.Get(); w != nil {
+		return w
 	}
-	if g.mainAllowClose != nil {
-		g.mainAllowClose.Store(true)
-	}
-	g.mainWin = nil
-	g.mainAllowClose = nil
-	win.Hide()
-	win.Close()
+	return g.updaterApp
 }
 
-// forceCloseWebUIWindow 在主线程静默销毁当前 webUIWin（不自动回跳主界面）。
-func (g *GuiApp) forceCloseWebUIWindow() {
-	win := g.webUIWin
-	if win == nil {
+// findLiveWindow 在 Wails 窗口管理器中查找仍在存活（未处于关闭中）的同名窗口（必须在主线程调用）。
+func (g *GuiApp) findLiveWindow(name string) *application.WebviewWindow {
+	wailsApp := g.wailsApp()
+	if wailsApp == nil {
+		return nil
+	}
+	for _, w := range wailsApp.Window.GetAll() {
+		if w.Name() != name {
+			continue
+		}
+		wv, ok := w.(*application.WebviewWindow)
+		if !ok {
+			continue
+		}
+		if g.closingWins != nil {
+			if _, closing := g.closingWins[wv]; closing {
+				continue
+			}
+		}
+		return wv
+	}
+	return nil
+}
+
+// markWindowClosing 标记窗口进入销毁流程，并延后清理映射防止内存增长（必须在主线程调用）。
+func (g *GuiApp) markWindowClosing(w *application.WebviewWindow) {
+	if w == nil {
 		return
 	}
-	if g.webUISilentClose != nil {
-		g.webUISilentClose.Store(true)
+	if g.closingWins == nil {
+		g.closingWins = make(map[*application.WebviewWindow]struct{})
 	}
+	g.closingWins[w] = struct{}{}
+	time.AfterFunc(5*time.Second, func() {
+		application.InvokeAsync(func() {
+			delete(g.closingWins, w)
+			delete(g.mainAllowCloses, w)
+			delete(g.webUISilentCloses, w)
+		})
+	})
+}
+
+// forceCloseMainWindow 在主线程安全销毁所有 main 窗口（含兜底清理孤儿实例，不弹出退出确认框）。
+func (g *GuiApp) forceCloseMainWindow() {
+	var targets []*application.WebviewWindow
+	seen := make(map[*application.WebviewWindow]struct{})
+
+	if g.mainWin != nil {
+		targets = append(targets, g.mainWin)
+		seen[g.mainWin] = struct{}{}
+	}
+	if wailsApp := g.wailsApp(); wailsApp != nil {
+		for _, w := range wailsApp.Window.GetAll() {
+			if w.Name() != "main" {
+				continue
+			}
+			if wv, ok := w.(*application.WebviewWindow); ok {
+				if _, exists := seen[wv]; !exists {
+					targets = append(targets, wv)
+					seen[wv] = struct{}{}
+				}
+			}
+		}
+	}
+
+	g.mainWin = nil
+
+	for _, win := range targets {
+		if g.closingWins != nil {
+			if _, alreadyClosing := g.closingWins[win]; alreadyClosing {
+				continue
+			}
+		}
+		if flag := g.mainAllowCloses[win]; flag != nil {
+			flag.Store(true)
+		}
+		g.markWindowClosing(win)
+		win.Hide()
+		win.Close()
+	}
+}
+
+// forceCloseWebUIWindow 在主线程静默销毁所有 webui 窗口（不自动回跳主界面）。
+func (g *GuiApp) forceCloseWebUIWindow() {
+	var targets []*application.WebviewWindow
+	seen := make(map[*application.WebviewWindow]struct{})
+
+	if g.webUIWin != nil {
+		targets = append(targets, g.webUIWin)
+		seen[g.webUIWin] = struct{}{}
+	}
+	if wailsApp := g.wailsApp(); wailsApp != nil {
+		for _, w := range wailsApp.Window.GetAll() {
+			if w.Name() != "webui" {
+				continue
+			}
+			if wv, ok := w.(*application.WebviewWindow); ok {
+				if _, exists := seen[wv]; !exists {
+					targets = append(targets, wv)
+					seen[wv] = struct{}{}
+				}
+			}
+		}
+	}
+
 	g.webUIWin = nil
-	g.webUISilentClose = nil
-	win.Hide()
-	win.Close()
+
+	for _, win := range targets {
+		if g.closingWins != nil {
+			if _, alreadyClosing := g.closingWins[win]; alreadyClosing {
+				continue
+			}
+		}
+		if flag := g.webUISilentCloses[win]; flag != nil {
+			flag.Store(true)
+		}
+		g.markWindowClosing(win)
+		win.Hide()
+		win.Close()
+	}
 }
 
 // createMainWindow 在主线程创建或聚焦 App 主界面窗口。
 func (g *GuiApp) createMainWindow() {
-	wailsApp := application.Get()
-	if wailsApp == nil {
-		wailsApp = g.updaterApp
-	}
+	wailsApp := g.wailsApp()
 	if wailsApp == nil {
 		return
+	}
+
+	if g.mainWin == nil {
+		if existing := g.findLiveWindow("main"); existing != nil {
+			g.mainWin = existing
+		}
 	}
 
 	if g.mainWin != nil {
@@ -192,6 +298,13 @@ func (g *GuiApp) createMainWindow() {
 		}
 		return
 	}
+
+	// 防重入：WebView2 初始化期间 Win32/COM STA 可能会泵出排队的事件或 InvokeAsync，
+	// 在 NewWithOptions 返回前拦截并发/重入创建请求。
+	if !g.creatingMain.CompareAndSwap(false, true) {
+		return
+	}
+	defer g.creatingMain.Store(false)
 
 	win := wailsApp.Window.NewWithOptions(application.WebviewWindowOptions{
 		Name:          "main",
@@ -222,9 +335,26 @@ func (g *GuiApp) createMainWindow() {
 		BackgroundType: application.BackgroundTypeTranslucent,
 	})
 
+	// 极端重入兜底：若创建返回时已有 mainWin 存在，丢弃多余窗口并聚焦已有窗口
+	if g.mainWin != nil {
+		g.markWindowClosing(win)
+		win.Hide()
+		win.Close()
+		if g.mainWin.IsMinimised() {
+			g.mainWin.UnMinimise()
+		}
+		g.mainWin.Show()
+		g.mainWin.Focus()
+		windowVisible.Store(true)
+		return
+	}
+
 	allowClose := &atomic.Bool{}
+	if g.mainAllowCloses == nil {
+		g.mainAllowCloses = make(map[*application.WebviewWindow]*atomic.Bool)
+	}
+	g.mainAllowCloses[win] = allowClose
 	g.mainWin = win
-	g.mainAllowClose = allowClose
 	windowVisible.Store(true)
 
 	// 点击主界面 ×：拦截并弹出 QuitDialog，由用户选择「退出」或「后台运行」
@@ -232,8 +362,8 @@ func (g *GuiApp) createMainWindow() {
 		if allowClose.Load() || g.quitting.Load() {
 			if g.mainWin == win {
 				g.mainWin = nil
-				g.mainAllowClose = nil
 			}
+			g.markWindowClosing(win)
 			if !g.inWebUI.Load() && (g.webUIWin == nil || !g.webUIWin.IsVisible()) {
 				windowVisible.Store(false)
 			}
@@ -339,7 +469,7 @@ func (g *GuiApp) OpenBrandURL(url string, windowSize string) {
 
 // EnterWebUI 由前端调用：按需创建本地 WebUI 管理面板大窗，同时销毁主界面窗口省内存。
 func (g *GuiApp) EnterWebUI() {
-	wailsApp := application.Get()
+	wailsApp := g.wailsApp()
 	if wailsApp == nil {
 		return
 	}
@@ -348,6 +478,12 @@ func (g *GuiApp) EnterWebUI() {
 
 	application.InvokeAsync(func() {
 		g.inWebUI.Store(true)
+
+		if g.webUIWin == nil {
+			if existing := g.findLiveWindow("webui"); existing != nil {
+				g.webUIWin = existing
+			}
+		}
 
 		if g.webUIWin != nil {
 			if g.webUIWin.IsMinimised() {
@@ -360,6 +496,11 @@ func (g *GuiApp) EnterWebUI() {
 			windowVisible.Store(true)
 			g.webUIWin.EmitEvent("webui:visibility", true)
 		} else {
+			if !g.creatingWebUI.CompareAndSwap(false, true) {
+				return
+			}
+			defer g.creatingWebUI.Store(false)
+
 			win := wailsApp.Window.NewWithOptions(application.WebviewWindowOptions{
 				Name:          "webui",
 				Title:         "Subs Free",
@@ -388,16 +529,19 @@ func (g *GuiApp) EnterWebUI() {
 
 			silentClose := &atomic.Bool{}
 			var backToMainOnce sync.Once
+			if g.webUISilentCloses == nil {
+				g.webUISilentCloses = make(map[*application.WebviewWindow]*atomic.Bool)
+			}
+			g.webUISilentCloses[win] = silentClose
 			g.webUIWin = win
-			g.webUISilentClose = silentClose
 			windowVisible.Store(true)
 
 			// WebUI 关闭 ×：直接销毁管理面板释放 WebView2 进程，并回到 App 主界面
 			win.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
 				if g.webUIWin == win {
 					g.webUIWin = nil
-					g.webUISilentClose = nil
 				}
+				g.markWindowClosing(win)
 				g.inWebUI.Store(false)
 				if g.mainWin == nil {
 					windowVisible.Store(false)
@@ -706,12 +850,22 @@ type TrayWindowState struct {
 
 // GetTrayWindowState 必须在主线程调用，返回真实窗口状态。
 func (g *GuiApp) GetTrayWindowState() TrayWindowState {
-	if g.inWebUI.Load() && g.webUIWin != nil {
-		vis := g.webUIWin.IsVisible() && !g.webUIWin.IsMinimised()
-		return TrayWindowState{Mode: "webui", IsVisible: vis}
+	if g.inWebUI.Load() {
+		win := g.webUIWin
+		if win == nil {
+			win = g.findLiveWindow("webui")
+		}
+		if win != nil {
+			vis := win.IsVisible() && !win.IsMinimised()
+			return TrayWindowState{Mode: "webui", IsVisible: vis}
+		}
 	}
-	if g.mainWin != nil {
-		vis := g.mainWin.IsVisible() && !g.mainWin.IsMinimised()
+	win := g.mainWin
+	if win == nil {
+		win = g.findLiveWindow("main")
+	}
+	if win != nil {
+		vis := win.IsVisible() && !win.IsMinimised()
 		return TrayWindowState{Mode: "main", IsVisible: vis}
 	}
 	return TrayWindowState{Mode: "background", IsVisible: false}
@@ -719,27 +873,49 @@ func (g *GuiApp) GetTrayWindowState() TrayWindowState {
 
 // ToggleFromTray 托盘图标/主菜单项单击切换逻辑：根据真实窗口状态精确切换。
 func (g *GuiApp) ToggleFromTray() {
+	now := time.Now().UnixNano()
+	last := g.lastTrayToggleNano.Load()
+	if now-last < int64(300*time.Millisecond) {
+		return
+	}
+	g.lastTrayToggleNano.Store(now)
+
 	application.InvokeAsync(func() {
+		if g.creatingMain.Load() || g.creatingWebUI.Load() {
+			return
+		}
+
 		st := g.GetTrayWindowState()
 		slog.Debug("托盘单击触发", "mode", st.Mode, "isVisible", st.IsVisible)
 
 		switch st.Mode {
 		case "webui":
-			if st.IsVisible {
-				hideWindow(g.webUIWin)
-			} else {
-				showWindow(g.webUIWin)
+			win := g.webUIWin
+			if win == nil {
+				win = g.findLiveWindow("webui")
+			}
+			if win != nil {
+				if st.IsVisible {
+					hideWindow(win)
+				} else {
+					showWindow(win)
+				}
 			}
 		case "main":
-			if st.IsVisible {
-				g.mainWin.Minimise()
-			} else {
-				if g.mainWin.IsMinimised() {
-					g.mainWin.UnMinimise()
+			if g.mainWin == nil {
+				g.mainWin = g.findLiveWindow("main")
+			}
+			if g.mainWin != nil {
+				if st.IsVisible {
+					g.mainWin.Minimise()
+				} else {
+					if g.mainWin.IsMinimised() {
+						g.mainWin.UnMinimise()
+					}
+					g.mainWin.Show()
+					g.mainWin.Focus()
+					windowVisible.Store(true)
 				}
-				g.mainWin.Show()
-				g.mainWin.Focus()
-				windowVisible.Store(true)
 			}
 		default: // "background"
 			g.inWebUI.Store(false)
@@ -771,12 +947,24 @@ func (g *GuiApp) HideToTray() {
 // showActiveWindow 从托盘/二次启动恢复窗口：WebUI 最小化进托盘则恢复原 WebUI，否则打开主界面。
 func (g *GuiApp) showActiveWindow() {
 	application.InvokeAsync(func() {
-		if g.inWebUI.Load() && g.webUIWin != nil {
-			showWindow(g.webUIWin)
-		} else {
-			g.inWebUI.Store(false)
-			g.createMainWindow()
+		if g.creatingMain.Load() || g.creatingWebUI.Load() {
+			return
 		}
+		if g.inWebUI.Load() {
+			win := g.webUIWin
+			if win == nil {
+				win = g.findLiveWindow("webui")
+			}
+			if win != nil {
+				showWindow(win)
+				if g.onTraySync != nil {
+					g.onTraySync()
+				}
+				return
+			}
+		}
+		g.inWebUI.Store(false)
+		g.createMainWindow()
 		if g.onTraySync != nil {
 			g.onTraySync()
 		}
