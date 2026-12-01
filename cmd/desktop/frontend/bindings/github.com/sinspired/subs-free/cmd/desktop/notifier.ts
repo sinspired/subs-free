@@ -5,6 +5,20 @@
 // @ts-ignore: Unused imports
 import { Call as $Call, CancellablePromise as $CancellablePromise } from "@wailsio/runtime";
 
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore: Unused imports
+import * as $models from "./models.js";
+
+/**
+ * SendCustomNotification 供前端按需发送自定义高级通知。
+ */
+export function SendCustomNotification(req: $models.CustomNotificationRequest): $CancellablePromise<void> {
+    return $Call.ByID(3914662624, req);
+}
+
+/**
+ * SendOSNotification 供前端调用的标准系统通知（静音、可点击聚焦窗口）。
+ */
 export function SendOSNotification(title: string, message: string): $CancellablePromise<void> {
     return $Call.ByID(4258797101, title, message);
 }

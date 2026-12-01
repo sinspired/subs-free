@@ -60,8 +60,9 @@ func startBackend(coreApp *app.App) bool {
 	registerGuiRoutes(coreApp.GetRouter())
 
 	// 注入系统通知回调：后端检测完成 → Wails3 托盘通知
+	utils.OSNotifyEventHook = dispatchCoreOSNotification
 	utils.OSNotifyHook = func(title, body string) {
-		sendOSNotification(title, body)
+		dispatchCoreOSNotification(utils.NotifyNodeStatus, title, body, "")
 	}
 
 	go coreApp.Run()

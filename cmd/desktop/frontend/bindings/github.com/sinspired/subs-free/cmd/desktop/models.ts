@@ -38,6 +38,23 @@ export interface CheckState {
 }
 
 /**
+ * CustomNotificationRequest 供前端或内部构造自定义通知使用。
+ */
+export interface CustomNotificationRequest {
+    "id"?: string;
+    "title": string;
+    "subtitle"?: string;
+    "body"?: string;
+    "categoryId"?: string;
+    "threadId"?: string;
+    "silent"?: boolean;
+    "soundName"?: string;
+    "interruptionLevel"?: string;
+    "delaySeconds"?: number;
+    "data"?: { [_ in string]?: any } | null;
+}
+
+/**
  * TrayWindowState 描述当前窗口与界面所处真实状态，供托盘菜单和单击切换使用。
  */
 export interface TrayWindowState {

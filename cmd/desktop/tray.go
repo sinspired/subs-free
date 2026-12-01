@@ -78,10 +78,17 @@ func startSysTray(
 
 	wailsApp.Event.On(updater.EventUpdateAvailable, func(e *application.CustomEvent) {
 		application.InvokeAsync(func() {
-			rel, _ := e.Data.(*updater.Release)
-			version := ""
+			var rel *updater.Release
+			switch v := e.Data.(type) {
+			case *updater.Release:
+				rel = v
+			case updater.Release:
+				rel = &v
+			}
 
+			version := ""
 			if rel != nil {
+				guiApp.SetLatestRelease(rel)
 				version = rel.Version
 			}
 			if version == "" {
@@ -94,10 +101,13 @@ func startSysTray(
 
 			if version != "" {
 				checkUpdateItem.SetLabel("有新版本 v" + version)
-				sendOSNotification("Subs Free 更新", "发现新版本 v"+version+"，请及时更新")
 			} else {
 				checkUpdateItem.SetLabel("有新版本")
-				sendOSNotification("Subs Free 更新", "发现新版本，请及时更新")
+			}
+
+			// 仅当本次会话未提示过该版本（且更新窗口未打开）时推送交互式系统通知
+			if guiApp.MarkUpdateNotifiedIfNew(version) {
+				sendUpdateAvailableNotification(version)
 			}
 		})
 	})
@@ -127,6 +137,11 @@ func startSysTray(
 				checkUpdateItem.SetLabel("更新就绪 v" + version + "（点击安装）")
 			} else {
 				checkUpdateItem.SetLabel("更新就绪（点击安装）")
+			}
+
+			// 更新窗口未处于可见状态时，弹出可交互「立即重启」通知
+			if guiApp.updateWin == nil || !guiApp.updateWin.IsVisible() {
+				sendUpdateReadyNotification(version)
 			}
 		})
 	})
@@ -178,7 +193,7 @@ func buildTrayMenu(
 		sendOSNotification("Subs Free", "已返回主界面")
 	})
 
-		// 同步托盘菜单语义（仅在状态变化时调用 menu.Update()，避免无谓重建 Windows 菜单）
+	// 同步托盘菜单语义（仅在状态变化时调用 menu.Update()，避免无谓重建 Windows 菜单）
 	var lastMenuKey string
 	syncTrayMenu := func() {
 		st := guiApp.GetTrayWindowState()
@@ -232,7 +247,7 @@ func buildTrayMenu(
 	triggerCheckMenu := menu.Add("开始检测")
 	triggerCheckMenu.OnClick(func(_ *application.Context) {
 		coreApp.TriggerCheck()
-		sendOSNotification("Subs Free", "已触发检测任务\n可在系统托盘、管理界面查看检测进度")
+		sendCheckStartedNotification()
 		triggerCheckMenu.SetEnabled(false)
 	})
 

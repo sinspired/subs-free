@@ -124,11 +124,13 @@ func main() {
 
 	// Wails 就绪后才启动后端
 	wailsApp.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(_ *application.ApplicationEvent) {
+		InitNotificationHandlers(guiApp)
+
 		appInitOK := startBackend(coreApp)
 		slog.Debug("Wails 就绪，后端初始化完成", "appReady", appInitOK)
 
 		if startHidden && guiApp.pendingInit {
-			sendOSNotification("Subs Free 端口冲突", "检测到端口被占用，已为您打开端口设置界面")
+			sendPortConflictNotification()
 		}
 
 		go guiupdater.CheckUpdateStatus(wailsApp)

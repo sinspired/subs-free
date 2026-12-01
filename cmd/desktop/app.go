@@ -85,6 +85,15 @@ type GuiApp struct {
 	// onTraySync 由 tray.go 注入，用于在窗口或自启状态变化时刷新托盘菜单语义。
 	onTraySync func()
 
+	// 缓存最近一次检测到的 Release 及已通知版本号（防止重复弹窗通知）
+	latestRelMu       sync.RWMutex
+	latestRel         *wupdater.Release
+	notifiedUpdateVer string
+
+	// WebUI 托盘隐藏状态与恢复期防抖（防止 Windows UnMinimise/Show 时误触发 WindowMinimise）
+	webUIHiddenToTray     atomic.Bool
+	webUIRestoreUntilNano atomic.Int64
+
 	// autostartCached 缓存开机自启状态，供托盘菜单快速比对刷新。
 	autostartCached atomic.Bool
 }
@@ -257,6 +266,7 @@ func (g *GuiApp) forceCloseWebUIWindow() {
 	}
 
 	g.webUIWin = nil
+	g.webUIHiddenToTray.Store(false)
 
 	for _, win := range targets {
 		if g.closingWins != nil {
@@ -486,6 +496,8 @@ func (g *GuiApp) EnterWebUI() {
 		}
 
 		if g.webUIWin != nil {
+			g.webUIRestoreUntilNano.Store(time.Now().Add(500 * time.Millisecond).UnixNano())
+			g.webUIHiddenToTray.Store(false)
 			if g.webUIWin.IsMinimised() {
 				g.webUIWin.UnMinimise()
 			}
@@ -495,6 +507,7 @@ func (g *GuiApp) EnterWebUI() {
 			g.webUIWin.Focus()
 			windowVisible.Store(true)
 			g.webUIWin.EmitEvent("webui:visibility", true)
+			dismissDeliveredNotification("subs-free-tray-state")
 		} else {
 			if !g.creatingWebUI.CompareAndSwap(false, true) {
 				return
@@ -543,6 +556,7 @@ func (g *GuiApp) EnterWebUI() {
 				}
 				g.markWindowClosing(win)
 				g.inWebUI.Store(false)
+				g.webUIHiddenToTray.Store(false)
 				if g.mainWin == nil {
 					windowVisible.Store(false)
 				}
@@ -559,8 +573,16 @@ func (g *GuiApp) EnterWebUI() {
 
 			// WebUI 最小化 _：隐藏收进托盘并暂停前端轮询，保留原窗口状态
 			win.OnWindowEvent(events.Common.WindowMinimise, func(e *application.WindowEvent) {
+				// 恢复窗口期间忽略 Windows 触发的瞬态 WindowMinimise
+				if time.Now().UnixNano() < g.webUIRestoreUntilNano.Load() {
+					return
+				}
+				// 已在托盘隐藏状态时忽略重复事件
+				if !g.webUIHiddenToTray.CompareAndSwap(false, true) {
+					return
+				}
 				hideWindow(win)
-				sendOSNotification("Subs Free", "管理面板已最小化到系统托盘，点击托盘图标可恢复")
+				sendTrayStateNotification("Subs Free", "管理面板已最小化到系统托盘，点击托盘图标可恢复")
 				if g.onTraySync != nil {
 					g.onTraySync()
 				}
@@ -576,6 +598,7 @@ func (g *GuiApp) EnterWebUI() {
 				}
 			})
 			win.OnWindowEvent(events.Common.WindowShow, func(e *application.WindowEvent) {
+				g.webUIHiddenToTray.Store(false)
 				windowVisible.Store(true)
 				win.EmitEvent("webui:visibility", true)
 				if g.onTraySync != nil {
@@ -583,6 +606,7 @@ func (g *GuiApp) EnterWebUI() {
 				}
 			})
 			win.OnWindowEvent(events.Common.WindowUnMinimise, func(e *application.WindowEvent) {
+				g.webUIHiddenToTray.Store(false)
 				windowVisible.Store(true)
 				win.EmitEvent("webui:visibility", true)
 				if g.onTraySync != nil {
@@ -590,6 +614,7 @@ func (g *GuiApp) EnterWebUI() {
 				}
 			})
 			win.OnWindowEvent(events.Common.WindowRestore, func(e *application.WindowEvent) {
+				g.webUIHiddenToTray.Store(false)
 				windowVisible.Store(true)
 				win.EmitEvent("webui:visibility", true)
 				if g.onTraySync != nil {
@@ -708,8 +733,9 @@ func (g *GuiApp) CompleteInit() error {
 
 	registerGuiRoutes(g.backend.GetRouter())
 
+	utils.OSNotifyEventHook = dispatchCoreOSNotification
 	utils.OSNotifyHook = func(title, body string) {
-		sendOSNotification(title, body)
+		dispatchCoreOSNotification(utils.NotifyNodeStatus, title, body, "")
 	}
 
 	go g.backend.Run()
@@ -717,7 +743,7 @@ func (g *GuiApp) CompleteInit() error {
 	g.configPath = g.backend.GetConfigPath()
 	g.pendingInit = false
 
-	sendOSNotification("Subs Free", "内核服务已成功启动")
+	sendInfoNotification("Subs Free", "内核服务已成功启动", threadLifecycle, true)
 	return nil
 }
 
@@ -793,7 +819,12 @@ func (g *GuiApp) SwitchConfigFile(path, enteredKey string) (AppInfo, error) {
 	registerGuiRoutes(newBackend.GetRouter())
 
 	utils.OSNotifyHook = func(title, body string) {
-		sendOSNotification(title, body)
+		sendInfoNotification(title, body, threadLifecycle, true)
+	}
+
+	utils.OSNotifyEventHook = dispatchCoreOSNotification
+	utils.OSNotifyHook = func(title, body string) {
+		dispatchCoreOSNotification(utils.NotifyNodeStatus, title, body, "")
 	}
 
 	go newBackend.Run()
@@ -896,9 +927,10 @@ func (g *GuiApp) ToggleFromTray() {
 			}
 			if win != nil {
 				if st.IsVisible {
+					g.webUIHiddenToTray.Store(true)
 					hideWindow(win)
 				} else {
-					showWindow(win)
+					g.restoreWebUIWindow(win)
 				}
 			}
 		case "main":
@@ -941,7 +973,7 @@ func (g *GuiApp) HideToTray() {
 			g.onTraySync()
 		}
 	})
-	sendOSNotification("Subs Free", "已关闭界面窗口，核心服务在后台持续运行\n点击系统托盘图标可重新打开")
+	sendTrayStateNotification("Subs Free", "已关闭界面窗口，核心服务在后台持续运行\n点击系统托盘图标可重新打开")
 }
 
 // showActiveWindow 从托盘/二次启动恢复窗口：WebUI 最小化进托盘则恢复原 WebUI，否则打开主界面。
@@ -956,7 +988,7 @@ func (g *GuiApp) showActiveWindow() {
 				win = g.findLiveWindow("webui")
 			}
 			if win != nil {
-				showWindow(win)
+				g.restoreWebUIWindow(win)
 				if g.onTraySync != nil {
 					g.onTraySync()
 				}
@@ -975,6 +1007,7 @@ func (g *GuiApp) showActiveWindow() {
 func (g *GuiApp) hideActiveWindow() {
 	application.InvokeAsync(func() {
 		if g.inWebUI.Load() && g.webUIWin != nil {
+			g.webUIHiddenToTray.Store(true)
 			hideWindow(g.webUIWin)
 		} else {
 			g.forceCloseMainWindow()
@@ -988,7 +1021,7 @@ func (g *GuiApp) hideActiveWindow() {
 // QuitApp 供前端"关闭确认对话框"选择退出时调用。
 func (g *GuiApp) QuitApp() {
 	g.quitting.Store(true)
-	sendOSNotification("Subs Free", "应用正在关闭…")
+	// sendOSNotification("Subs Free", "应用正在关闭…")
 	app := application.Get()
 	if app != nil {
 		app.Quit()
@@ -1425,9 +1458,11 @@ func (g *GuiApp) emitUpdateSnapshot(rel *wupdater.Release) {
 }
 
 func (g *GuiApp) closeUpdateWindow() {
-	if g.updateWin != nil {
-		g.updateWin.Close()
-	}
+	application.InvokeAsync(func() {
+		if g.updateWin != nil {
+			g.updateWin.Close()
+		}
+	})
 }
 
 func (g *GuiApp) teardownUpdateWindow() {
@@ -1956,4 +1991,98 @@ func (g *GuiApp) APIProxy(method, path, body string) string {
 		return fail(500, "响应序列化失败")
 	}
 	return string(result)
+}
+
+// SetLatestRelease 缓存最近一次发现的新版本 Release。
+func (g *GuiApp) SetLatestRelease(rel *wupdater.Release) {
+	if rel == nil {
+		return
+	}
+	g.latestRelMu.Lock()
+	g.latestRel = rel
+	g.latestRelMu.Unlock()
+}
+
+// MarkUpdateNotifiedIfNew 判断该版本是否尚未在本次运行中发送过系统通知（且更新窗口未打开）。
+func (g *GuiApp) MarkUpdateNotifiedIfNew(version string) bool {
+	g.latestRelMu.Lock()
+	defer g.latestRelMu.Unlock()
+	if g.updateWin != nil && g.updateWin.IsVisible() {
+		return false
+	}
+	key := strings.TrimPrefix(version, "v")
+	if key != "" && g.notifiedUpdateVer == key {
+		return false
+	}
+	g.notifiedUpdateVer = key
+	return true
+}
+
+// OpenUpdateWindowFromNotification 从系统通知点击打开/聚焦更新窗口。
+func (g *GuiApp) OpenUpdateWindowFromNotification() {
+	g.latestRelMu.RLock()
+	rel := g.latestRel
+	g.latestRelMu.RUnlock()
+
+	application.InvokeAsync(func() {
+		if g.updateWin != nil {
+			if g.updateWin.IsMinimised() {
+				g.updateWin.UnMinimise()
+			}
+			g.updateWin.Show()
+			g.updateWin.Focus()
+			return
+		}
+		if rel != nil {
+			g.showUpdateWindow(rel)
+			return
+		}
+		// 若尚未缓存 Release（例如来自冷启动状态检查），回退到主动检查
+		go g.CheckForUpdates()
+	})
+}
+
+// SkipUpdateFromNotification 从系统通知直接跳过指定版本。
+func (g *GuiApp) SkipUpdateFromNotification(version string) {
+	if g.updaterApp == nil {
+		return
+	}
+	g.latestRelMu.RLock()
+	if version == "" && g.latestRel != nil {
+		version = g.latestRel.Version
+	}
+	g.latestRelMu.RUnlock()
+
+	if version != "" {
+		g.updaterApp.Updater.SkipVersion(version)
+	}
+	g.updaterApp.Event.Emit(wupdater.EventNoUpdate, nil)
+
+	application.InvokeAsync(func() {
+		g.closeUpdateWindow()
+	})
+}
+
+// RestartForUpdateFromNotification 从「更新就绪」通知直接重启完成安装。
+func (g *GuiApp) RestartForUpdateFromNotification() {
+	if g.updaterApp == nil {
+		return
+	}
+	go func() {
+		if err := g.updaterApp.Updater.Restart(context.Background()); err != nil {
+			slog.Warn("重启应用更新失败", "error", err)
+			sendOSNotification("Subs Free 更新失败", err.Error())
+		}
+	}()
+}
+
+// restoreWebUIWindow 安全恢复 WebUI 窗口，并屏蔽恢复瞬间 Windows 可能触发的瞬态 WindowMinimise。
+func (g *GuiApp) restoreWebUIWindow(win *application.WebviewWindow) {
+	if win == nil {
+		return
+	}
+	g.webUIRestoreUntilNano.Store(time.Now().Add(500 * time.Millisecond).UnixNano())
+	g.webUIHiddenToTray.Store(false)
+	showWindow(win)
+	dismissDeliveredNotification("subs-free-tray-state")
 }

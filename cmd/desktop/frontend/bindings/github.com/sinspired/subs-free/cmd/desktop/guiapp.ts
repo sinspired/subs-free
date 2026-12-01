@@ -13,6 +13,9 @@ import { Call as $Call, CancellablePromise as $CancellablePromise } from "@wails
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
 import * as updater$0 from "../../updater/models.js";
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore: Unused imports
+import * as updater$1 from "../../../../wailsapp/wails/v3/pkg/updater/models.js";
 
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
@@ -156,6 +159,13 @@ export function MarkAPIKeyManual(): $CancellablePromise<void> {
 }
 
 /**
+ * MarkUpdateNotifiedIfNew 判断该版本是否尚未在本次运行中发送过系统通知（且更新窗口未打开）。
+ */
+export function MarkUpdateNotifiedIfNew(version: string): $CancellablePromise<boolean> {
+    return $Call.ByID(2285274977, version);
+}
+
+/**
  * NotifyAutostartChanged 安全向主界面同步开机自启 / 静默自启状态变化事件。
  */
 export function NotifyAutostartChanged(enabled: boolean): $CancellablePromise<void> {
@@ -226,10 +236,24 @@ export function OpenSubStoreWindow(): $CancellablePromise<void> {
 }
 
 /**
+ * OpenUpdateWindowFromNotification 从系统通知点击打开/聚焦更新窗口。
+ */
+export function OpenUpdateWindowFromNotification(): $CancellablePromise<void> {
+    return $Call.ByID(882648860);
+}
+
+/**
  * QuitApp 供前端"关闭确认对话框"选择退出时调用。
  */
 export function QuitApp(): $CancellablePromise<void> {
     return $Call.ByID(1033637092);
+}
+
+/**
+ * RestartForUpdateFromNotification 从「更新就绪」通知直接重启完成安装。
+ */
+export function RestartForUpdateFromNotification(): $CancellablePromise<void> {
+    return $Call.ByID(1350143134);
 }
 
 /**
@@ -261,6 +285,13 @@ export function SetAutostartMode(enabled: boolean, silent: boolean): $Cancellabl
 }
 
 /**
+ * SetLatestRelease 缓存最近一次发现的新版本 Release。
+ */
+export function SetLatestRelease(rel: updater$1.Release | null): $CancellablePromise<void> {
+    return $Call.ByID(3057387502, rel);
+}
+
+/**
  * SetPorts 更新端口配置。
  */
 export function SetPorts(httpPort: string, subStorePort: string): $CancellablePromise<void> {
@@ -279,6 +310,13 @@ export function SetSilentAutoStart(silent: boolean): $CancellablePromise<void> {
  */
 export function ShowWindow(): $CancellablePromise<void> {
     return $Call.ByID(91192051);
+}
+
+/**
+ * SkipUpdateFromNotification 从系统通知直接跳过指定版本。
+ */
+export function SkipUpdateFromNotification(version: string): $CancellablePromise<void> {
+    return $Call.ByID(1900687435, version);
 }
 
 /**
