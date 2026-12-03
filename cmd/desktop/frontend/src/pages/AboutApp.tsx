@@ -483,7 +483,7 @@ export function AboutApp() {
                       <div class="aw-qr-item"
                         onClick={() =>
                           navigator.clipboard
-                            .writeText('docker pull sinspired/subs-check-pro')
+                            .writeText('docker pull sinspired/subs-check-pro:latest')
                             .then(() => toast('已复制 Docker 命令'))
                         }>
 
@@ -500,7 +500,7 @@ export function AboutApp() {
                           />
                         </svg>
                         <span class="aw-qr-label">Docker</span>
-                        <span class="aw-qr-val aw-qr-cmd">docker pull sinspired/subs-check-pro</span>
+                        <span class="aw-qr-val aw-qr-cmd">docker pull sinspired/subs-check-pro:latest</span>
                         {/* 复制图标 */}
                         <svg class="aw-qr-action" width="11" height="11" viewBox="0 0 24 24" fill="none"
                           stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
