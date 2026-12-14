@@ -1,123 +1,140 @@
 /**
  * frontend/src/hooks/useTheme.ts
+ * 系统 / 浅色 / 深色三态主题，同步到 WebUI 的 /admin/theme。
  */
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
+import type { ThemePreference } from '../components/ThemeIcon';
 
 const STORAGE_KEY = 'scp_theme';
+const VALID_PREFERENCES: ThemePreference[] = ['auto', 'light', 'dark'];
 
 /** 获取 Gin HTTP 服务的 base URL（由 app.tsx 在 loadAppInfo 后注入）。 */
 function getBaseURL(): string {
   return (window as any).__CORE_BASE_URL || 'http://127.0.0.1:8199';
 }
 
-/**
- * 将 'auto' / '' 解析为具体的 'dark' 或 'light'。
- * 保留原始字符串以便与服务端保存格式一致（只在渲染时才调用 resolve）。
- */
-function resolveTheme(t: string): string {
-  if (t === 'auto' || !t) {
-    return matchMedia('(prefers-color-scheme:dark)').matches ? 'dark' : 'light';
-  }
-  return t;
+function normalizePreference(value: unknown): ThemePreference {
+  return VALID_PREFERENCES.indexOf(value as ThemePreference) >= 0 ? value as ThemePreference : 'auto';
 }
 
-/**
- * 从服务端 /admin/theme 读取主题值。
- *
- * 优先级：服务端明确值 > 登录窗口 localStorage > 系统主题
- * 若服务端返回 'auto' / 空，则把 localStorage 里的非 auto 值回写服务端，
- * 实现"重启后自动恢复上次手动设置的主题"。
- */
-async function fetchThemeFromServer(): Promise<string> {
+function getStoredPreference(): ThemePreference {
   try {
-    const r = await fetch(`${getBaseURL()}/admin/theme`);
-    const d = await r.json();
-    if (d.theme && d.theme !== 'auto') return d.theme;
-
-    // 服务端无明确值，读本地存储
-    const local = localStorage.getItem(STORAGE_KEY);
-    if (local && local !== 'auto') {
-      // 回写服务端，让后续打开的其他窗口也能读到
-      saveThemeToServer(local);
-      return local;
-    }
-    return resolveTheme('auto');
+    return normalizePreference(localStorage.getItem(STORAGE_KEY));
   } catch {
-    // 网络/端口错误：直接从 localStorage 恢复
-    return resolveTheme(localStorage.getItem(STORAGE_KEY) || 'auto');
+    return 'auto';
   }
 }
 
-/**
- * 将主题值持久化到服务端（fire-and-forget）。
- * 调用方保证 t 为 'dark' | 'light' | 'auto'。
- */
-function saveThemeToServer(t: string) {
+function resolveTheme(preference: ThemePreference): 'dark' | 'light' {
+  if (preference !== 'auto') return preference;
+  try {
+    if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) return 'dark';
+  } catch { }
+  return 'light';
+}
+
+async function fetchThemeFromServer(): Promise<ThemePreference> {
+  try {
+    const response = await fetch(`${getBaseURL()}/admin/theme`);
+    if (!response.ok) throw new Error('theme endpoint unavailable');
+    const data = await response.json();
+    if (data && typeof data.theme === 'string') return normalizePreference(data.theme);
+  } catch { }
+  return getStoredPreference();
+}
+
+function saveThemeToServer(preference: ThemePreference): void {
   fetch(`${getBaseURL()}/admin/theme`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ theme: t }),
+    body: JSON.stringify({ theme: preference }),
   }).catch(() => { });
 }
 
 export function useTheme() {
-  /**
-   * 初始值：优先读登录窗口自己的 localStorage，避免等待 fetch 期间的首帧闪烁。
-   * 若 localStorage 为空则回退系统主题。
-   */
-  const [theme, setTheme] = useState<string>(() =>
-    resolveTheme(localStorage.getItem(STORAGE_KEY) || 'auto')
-  );
+  const [themePreference, setThemePreference] = useState<ThemePreference>(() => getStoredPreference());
+  const [theme, setTheme] = useState<'dark' | 'light'>(() => resolveTheme(getStoredPreference()));
+  const preferenceRef = useRef<ThemePreference>(themePreference);
+  const userChangedRef = useRef(false);
+  preferenceRef.current = themePreference;
 
-  /** 每当 theme 变化时同步写入 <html data-theme="…">。 */
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
-  }, [theme]);
+    document.documentElement.setAttribute('data-theme-preference', themePreference);
+  }, [theme, themePreference]);
 
-  /**
-   * 首次 mount 时发起一次服务端同步。
-   * 此时 __CORE_BASE_URL 可能尚未设置（app.tsx loadAppInfo 未完成），
-   * getBaseURL() 回退 8199；对于默认端口用户，此次 fetch 即可成功。
-   * 非默认端口用户等待 app.tsx 调用 syncFromServer() 再做一次正确同步。
-   */
   useEffect(() => {
-    fetchThemeFromServer().then(setTheme);
+    let active = true;
+    const media = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+
+    const applyExternalPreference = (value: unknown) => {
+      const next = normalizePreference(value);
+      preferenceRef.current = next;
+      setThemePreference(next);
+      setTheme(resolveTheme(next));
+      try { localStorage.setItem(STORAGE_KEY, next); } catch { }
+    };
+
+    fetchThemeFromServer().then((preference) => {
+      if (!active || userChangedRef.current) return;
+      applyExternalPreference(preference);
+    });
+
+    const handleSystemChange = () => {
+      if (preferenceRef.current === 'auto') setTheme(resolveTheme('auto'));
+    };
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key !== STORAGE_KEY) return;
+      applyExternalPreference(event.newValue || 'auto');
+    };
+    const handlePreferenceEvent = (event: Event) => {
+      const customEvent = event as CustomEvent;
+      if (!customEvent.detail) return;
+      applyExternalPreference(customEvent.detail);
+    };
+
+    if (media && media.addListener) media.addListener(handleSystemChange);
+    window.addEventListener('storage', handleStorage);
+    window.addEventListener('scp-theme-preference-change', handlePreferenceEvent as EventListener);
+
+    return () => {
+      active = false;
+      if (media && media.removeListener) media.removeListener(handleSystemChange);
+      window.removeEventListener('storage', handleStorage);
+      window.removeEventListener('scp-theme-preference-change', handlePreferenceEvent as EventListener);
+    };
   }, []);
 
-  /**
-   * 供 app.tsx 在 __CORE_BASE_URL 确定后（loadAppInfo 完成后）主动调用，
-   * 修复非默认端口用户初始化竞态：用正确端口重新读一次服务端主题。
-   */
-  const syncFromServer = () => {
-    fetchThemeFromServer().then(setTheme);
+  const setPreference = (value: ThemePreference, persist: boolean) => {
+    const next = normalizePreference(value);
+    userChangedRef.current = persist;
+    preferenceRef.current = next;
+    setThemePreference(next);
+    setTheme(resolveTheme(next));
+
+    try { localStorage.setItem(STORAGE_KEY, next); } catch { }
+    if (persist) saveThemeToServer(next);
+
+    try {
+      window.dispatchEvent(new CustomEvent('scp-theme-preference-change', { detail: next }));
+    } catch { }
   };
 
-  /**
-   * 切换深色 / 浅色主题。
-   *
-   * 同步写 localStorage，保证服务端不可用时重启后依然可从本地恢复。
-   * 同时 POST 到服务端，让其他已打开的窗口（admin、analysis 等）
-   * 下次初始化时读到一致的主题值。
-   */
+  /** 点击循环：系统 → 浅色 → 深色 → 系统。 */
   const toggleTheme = () => {
-    const next = theme === 'dark' ? 'light' : 'dark';
-    setTheme(next);
-
-    localStorage.setItem(STORAGE_KEY, next);
-    saveThemeToServer(next);
+    const order: ThemePreference[] = ['auto', 'light', 'dark'];
+    const index = order.indexOf(preferenceRef.current);
+    setPreference(order[(index + 1) % order.length], true);
   };
 
-  /**
-   * 重置为系统默认主题（双击切换按钮触发）。
-   *
-   * 清除 localStorage，确保服务端不可用时重启后跟随系统主题（而非卡在上次手动值）。
-   */
-  const resetTheme = () => {
-    const sys = resolveTheme('auto');
-    setTheme(sys);
-  
-    saveThemeToServer('auto');
+  const resetTheme = () => setPreference('auto', true);
+
+  /** 供主窗口在确认服务端端口后再次同步；用户已经手动操作时不覆盖选择。 */
+  const syncFromServer = () => {
+    fetchThemeFromServer().then((preference) => {
+      if (!userChangedRef.current) setPreference(preference, false);
+    });
   };
 
-  return { theme, toggleTheme, resetTheme, syncFromServer };
+  return { theme, themePreference, toggleTheme, resetTheme, syncFromServer };
 }

@@ -124,8 +124,8 @@ button, .icon-btn { min-height: 44px; min-width: 44px; cursor: pointer; }
 .m-header { display: flex; flex-direction: column; align-items: center; padding: 0px 0 20px; position: relative; }
 
 .theme-btn { position: absolute; right: -4px; border: none; background: transparent; color: var(--text-sub); border-radius: 50%; padding: 10px; transition: all 0.2s; }
-.theme-btn:active { transform: scale(0.95); }
-.theme-btn svg { width: 20px; height: 20px; }
+.theme-btn:active { background: var(--code-bg); transform: scale(0.95); }
+.theme-btn svg { width: 20px; height: 20px; display: block; }
 
 .logo-box { width: 68px; height: 68px; background: var(--card); border: 1px solid var(--border); border-radius: 20px; display: flex; justify-content: center; align-items: center; box-shadow: 0 10px 24px rgba(0, 0, 0, 0.05); margin-top: 12px; margin-bottom: 24px; transition: background-color 0.3s; flex-shrink: 0; }
 

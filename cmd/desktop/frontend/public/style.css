@@ -212,6 +212,10 @@ button:focus-visible {
 .theme-btn {
   margin-left: 0;
 }
+.theme-btn svg {
+  display: block;
+  flex-shrink: 0;
+}
 
 /* ── 加载/错误状态 ── */
 .state-box {

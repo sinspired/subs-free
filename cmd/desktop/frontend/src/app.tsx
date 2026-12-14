@@ -10,6 +10,7 @@ import { useToast } from './hooks/useToast';
 import { useWailsReady } from './hooks/useWailsReady';
 
 import { Header } from './components/Header';
+import { getThemeTitle, ThemeIcon } from './components/ThemeIcon';
 import { KeySection, DesktopCheckState, LastStats } from './components/KeySection';
 import { PortConflict } from './components/PortConflict';
 import { PasswordConfirm } from './components/PasswordConfirm';
@@ -129,9 +130,8 @@ function parseLogLine(line: string): ParsedLogLine {
 // ── 独立实时日志窗口（/?window=logs）──────────────────────────────
 function LogsWindow() {
   const ready = useWailsReady();
-  const { theme, toggleTheme, syncFromServer } = useTheme();
+  const { theme, themePreference, toggleTheme, syncFromServer } = useTheme();
   const { msg, visible, toast } = useToast();
-  const isDark = theme === 'dark';
 
   const [logLines, setLogLines] = useState<string[]>([]);
   const [logAutoFollow, setLogAutoFollow] = useState(true);
@@ -334,26 +334,13 @@ function LogsWindow() {
 
           <span class="desk-log-sep" />
 
-          <button class="icon-btn theme-btn" onClick={toggleTheme} title="切换主题">
-            {!isDark ? (
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none"
-                stroke="currentColor" stroke-width="2" stroke-linecap="round">
-                <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
-              </svg>
-            ) : (
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none"
-                stroke="currentColor" stroke-width="2" stroke-linecap="round">
-                <circle cx="12" cy="12" r="5" />
-                <line x1="12" y1="1" x2="12" y2="3" />
-                <line x1="12" y1="21" x2="12" y2="23" />
-                <line x1="4.22" y1="4.22" x2="5.64" y2="5.64" />
-                <line x1="18.36" y1="18.36" x2="19.78" y2="19.78" />
-                <line x1="1" y1="12" x2="3" y2="12" />
-                <line x1="21" y1="12" x2="23" y2="12" />
-                <line x1="4.22" y1="19.78" x2="5.64" y2="18.36" />
-                <line x1="18.36" y1="5.64" x2="19.78" y2="4.22" />
-              </svg>
-            )}
+          <button
+            class="icon-btn theme-btn"
+            onClick={toggleTheme}
+            title={getThemeTitle(themePreference, theme)}
+            aria-label={getThemeTitle(themePreference, theme)}
+          >
+            <ThemeIcon preference={themePreference} size={14} />
           </button>
         </div>
       </div>
@@ -409,9 +396,8 @@ function LogsWindow() {
 // ── 主界面窗口 ────────────────────────────────────────────────────
 function MainApp() {
   const ready = useWailsReady();
-  const { theme, toggleTheme, syncFromServer } = useTheme();
+  const { theme, themePreference, toggleTheme, syncFromServer } = useTheme();
   const { msg, visible, toast } = useToast();
-  const isDark = theme === 'dark';
 
   const [view, setView] = useState<View>('loading');
   const [info, setInfo] = useState<AppInfo | null>(null);
@@ -913,26 +899,13 @@ function MainApp() {
 
       <div class="lp-drag-area" />
 
-      <button class="icon-btn theme-btn" onClick={toggleTheme} title="切换主题">
-        {!isDark ? (
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none"
-            stroke="currentColor" stroke-width="2" stroke-linecap="round">
-            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
-          </svg>
-        ) : (
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none"
-            stroke="currentColor" stroke-width="2" stroke-linecap="round">
-            <circle cx="12" cy="12" r="5" />
-            <line x1="12" y1="1" x2="12" y2="3" />
-            <line x1="12" y1="21" x2="12" y2="23" />
-            <line x1="4.22" y1="4.22" x2="5.64" y2="5.64" />
-            <line x1="18.36" y1="18.36" x2="19.78" y2="19.78" />
-            <line x1="1" y1="12" x2="3" y2="12" />
-            <line x1="21" y1="12" x2="23" y2="12" />
-            <line x1="4.22" y1="19.78" x2="5.64" y2="18.36" />
-            <line x1="18.36" y1="5.64" x2="19.78" y2="4.22" />
-          </svg>
-        )}
+      <button
+        class="icon-btn theme-btn"
+        onClick={toggleTheme}
+        title={getThemeTitle(themePreference, theme)}
+        aria-label={getThemeTitle(themePreference, theme)}
+      >
+        <ThemeIcon preference={themePreference} size={15} />
       </button>
     </div>
   );
@@ -943,7 +916,7 @@ function MainApp() {
       {view === 'loading' && (
         <div class="page">
           <div class="card">
-            <Header theme={theme} toggleTheme={toggleTheme} onRequestClose={requestClose} />
+            <Header theme={theme} themePreference={themePreference} toggleTheme={toggleTheme} onRequestClose={requestClose} />
             <div class="state-box">
               <div class="spinner" />
               <span>正在加载应用信息…</span>
@@ -956,7 +929,7 @@ function MainApp() {
       {view === 'error' && (
         <div class="page">
           <div class="card">
-            <Header theme={theme} toggleTheme={toggleTheme} onRequestClose={requestClose} />
+            <Header theme={theme} themePreference={themePreference} toggleTheme={toggleTheme} onRequestClose={requestClose} />
             <div class="state-box" style="color:var(--warn)">
               ⚠️ 初始化失败：{errMsg}
             </div>

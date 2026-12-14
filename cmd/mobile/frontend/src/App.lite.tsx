@@ -3,6 +3,8 @@ import { Fragment } from "preact";
 import { useState, useEffect, useRef, useCallback, useMemo } from "preact/hooks";
 import { GuiApp } from "../bindings/github.com/sinspired/subs-free/cmd/mobile";
 import { md2html } from "./utils/markdown";
+import { getThemeTitle, normalizeThemePreference, resolveTheme, ThemeIcon } from "./components/ThemeIcon";
+import type { ThemePreference } from "./components/ThemeIcon";
 
 // --- ES2019 Polyfills ---
 if (!(String.prototype as any).at) {
@@ -79,7 +81,12 @@ interface UpdateInfo {
 }
 
 export function App() {
-  const [theme, setTheme] = useState<"light" | "dark">("light");
+  const [themePreference, setThemePreference] = useState<ThemePreference>(() => {
+    try { return normalizeThemePreference(localStorage.getItem("scp-theme")); } catch (e) { return "auto"; }
+  });
+  const themePreferenceRef = useRef<ThemePreference>(themePreference);
+  const [theme, setTheme] = useState<"light" | "dark">(() => resolveTheme(themePreference));
+  const statusBarReadyRef = useRef(false);
 
   // 从缓存读取最后一次的有效状态，防止热切回出现内容闪缩
   const [info, setInfo] = useState<AppInfo | null>(() => {
@@ -232,25 +239,63 @@ export function App() {
     });
   };
 
+  const applyThemePreference = (value: ThemePreference, persist: boolean) => {
+    const preference = normalizeThemePreference(value);
+    const effectiveTheme = resolveTheme(preference);
+    themePreferenceRef.current = preference;
+    setThemePreference(preference);
+    setTheme(effectiveTheme);
+    document.documentElement.setAttribute("data-theme", effectiveTheme);
+    document.documentElement.setAttribute("data-theme-preference", preference);
+    if (persist) {
+      try { localStorage.setItem("scp-theme", preference); } catch (e) { }
+    }
+    if (statusBarReadyRef.current) {
+      try { GuiApp.SetStatusBarAppearance(effectiveTheme === "dark"); } catch (e) { }
+    }
+  };
+
   // 初始化与主题和生命周期
   useEffect(() => {
-    const saved = localStorage.getItem("scp-theme") as "light" | "dark" | null;
-    const initialTheme = saved || (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
-    setTheme(initialTheme);
-    document.documentElement.setAttribute("data-theme", initialTheme);
+    let initialPreference: ThemePreference = "auto";
+    try { initialPreference = normalizeThemePreference(localStorage.getItem("scp-theme")); } catch (e) { }
+    applyThemePreference(initialPreference, false);
+
+    const themeMedia = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+    const handleSystemThemeChange = () => {
+      if (themePreferenceRef.current === "auto") applyThemePreference("auto", false);
+    };
+    // addListener 在旧版 Android WebView 中也可用，Lite 构建不依赖较新的 addEventListener。
+    if (themeMedia && typeof themeMedia.addListener === "function") {
+      themeMedia.addListener(handleSystemThemeChange);
+    }
+
+    const syncThemeFromServer = async () => {
+      try {
+        const raw = await GuiApp.APIProxy("GET", "/admin/theme", "");
+        const response = JSON.parse(raw) as { status: number; body: string };
+        if (response.status >= 200 && response.status < 300) {
+          const data = JSON.parse(response.body || "{}");
+          if (data && typeof data.theme === "string") {
+            applyThemePreference(normalizeThemePreference(data.theme), true);
+          }
+        }
+      } catch (e) { }
+    };
 
     let interval: number;
 
     // 安全延迟调用 Android JNI 接口与所有 IPC 请求，防止从后台冷重建 Activity 时由于 Context 未就绪导致底层闪退
     const mountTimeout = setTimeout(() => {
-      try { GuiApp.SetStatusBarAppearance(initialTheme === "dark"); } catch (e) { }
+      statusBarReadyRef.current = true;
+      try { GuiApp.SetStatusBarAppearance(resolveTheme(themePreferenceRef.current) === "dark"); } catch (e) { }
       try {
         if (!isCheckingRef.current && typeof (GuiApp as any).StopForegroundService === 'function') {
           (GuiApp as any).StopForegroundService();
         }
       } catch (e) { }
 
-      initApp();
+      initApp().then(() => syncThemeFromServer()).catch(() => { });
       interval = window.setInterval(pollStatus, 1000);
     }, 600);
 
@@ -289,6 +334,9 @@ export function App() {
       clearInterval(interval);
       window.clearTimeout(initTimerRef.current);
       document.removeEventListener("visibilitychange", handleVisibility);
+      if (themeMedia && typeof themeMedia.removeListener === "function") {
+        themeMedia.removeListener(handleSystemThemeChange);
+      }
     };
   }, []);
 
@@ -455,14 +503,15 @@ export function App() {
     }
   };
 
-  const toggleTheme = () => {
+  const toggleTheme = async () => {
     triggerHaptic("selection");
-    const next = theme === "light" ? "dark" : "light";
-    setTheme(next);
-    document.documentElement.setAttribute("data-theme", next);
-    localStorage.setItem("scp-theme", next);
-    // 深色背景配深色图标（或反过来）会导致状态栏内容看不清。
-    try { GuiApp.SetStatusBarAppearance(next === "dark"); } catch (e) { }
+    const order: ThemePreference[] = ["auto", "light", "dark"];
+    const currentIndex = order.indexOf(themePreferenceRef.current);
+    const next = order[(currentIndex + 1) % order.length];
+    applyThemePreference(next, true);
+    try {
+      await GuiApp.APIProxy("POST", "/admin/theme", JSON.stringify({ theme: next }));
+    } catch (e) { }
   };
 
   const showToast = (msg: string, type: "info" | "success" | "error" = "info") => {
@@ -1075,12 +1124,13 @@ export function App() {
   return (
     <div class="m-page">
       <header class="m-header">
-        <button class="icon-btn theme-btn" onClick={toggleTheme} title="切换主题">
-          {theme === "light" ? (
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="5" /><line x1="12" y1="1" x2="12" y2="3" /><line x1="12" y1="21" x2="12" y2="23" /><line x1="4.22" y1="4.22" x2="5.64" y2="5.64" /><line x1="18.36" y1="18.36" x2="19.78" y2="19.78" /><line x1="1" y1="12" x2="3" y2="12" /><line x1="21" y1="12" x2="23" y2="12" /><line x1="4.22" y1="19.78" x2="5.64" y2="18.36" /><line x1="18.36" y1="5.64" x2="19.78" y2="4.22" /></svg>
-          ) : (
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" /></svg>
-          )}
+        <button
+          class="icon-btn theme-btn"
+          onClick={toggleTheme}
+          title={getThemeTitle(themePreference, theme)}
+          aria-label={getThemeTitle(themePreference, theme)}
+        >
+          <ThemeIcon preference={themePreference} />
         </button>
         <div class="logo-box"><img src="/static/icon/subs-check-pro.svg" alt="Logo" /></div>
         <div class="slogan">高性能网络节点检测管理引擎</div>
