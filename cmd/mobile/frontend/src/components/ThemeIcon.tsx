@@ -1,5 +1,3 @@
-import { JSX } from 'preact';
-
 export type ThemePreference = 'auto' | 'light' | 'dark';
 
 interface ThemeIconProps {
@@ -26,7 +24,7 @@ export function getThemeTitle(preference: ThemePreference | string, effectiveThe
   return `当前：${label}主题（${effective}），点击切换`;
 }
 
-export function ThemeIcon({ preference, size = 20 }: ThemeIconProps): JSX.Element {
+export function ThemeIcon({ preference, size = 20 }: ThemeIconProps) {
   if (preference === 'light') {
     return (
       <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
